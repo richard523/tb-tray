@@ -3,8 +3,9 @@
 Battery indicator for the **Turtle Beach Stealth 700 Gen 3** in the Linux
 system tray. Companion to
 [tb-heal](https://github.com/richard523/tb-heal): it polls `tb-heal --json`
-on a timer and turns the answer into a tray icon, a status menu and a
-low-battery toast.
+on a timer (slow while linked, fast whenever the link is down) and turns
+the answer into a tray icon, a status menu, and self-heals the known
+dongle failure modes.
 
 ![icon states](docs/icon-states.png)
 
@@ -44,6 +45,7 @@ the first menu entry, e.g.
 | Copy status | `wl-copy` the status line |
 | Run tb-heal | one-shot tb-heal, report shown as a notification |
 | Kick audio | close and reopen the dongle's audio pipe - the fix when the headset goes silent while everything streams fine |
+| Reset transmitter | USB-reset a hung dongle (re-enumerates it) - the manual form of the automatic escalation |
 | Quit | exit (autostart brings it back next login) |
 
 ## GNOME
@@ -86,7 +88,7 @@ autostart entry.
 
 | Option | Meaning |
 |---|---|
-| `--interval S` | poll interval, default 120 s (min 10) |
+| `--interval S` | poll interval while linked, default 120 s (min 10); drops to 10 s automatically whenever the link is down |
 | `--heal` | also re-run tb-heal's self-heal each poll (default: report only - a healing daemon would fight deliberate output switching) |
 | `--version` | print version |
 
@@ -102,29 +104,46 @@ the tray never blocks. A poll that comes back with a transient error
 exchanges on a lock, so this is rare) is retried once before the error
 reaches the icon.
 
-The 120 s default is deliberate. Every poll briefly detaches the
-dongle's HID driver - a kernel usbfs requirement: control transfers
-need an interface claim, and the claim needs the driver off (verified
-EBUSY otherwise, even for EP0). During that ~0.4 s window the
+The 120 s default (while linked) is deliberate. Every poll briefly
+detaches the dongle's HID driver - a kernel usbfs requirement: control
+transfers need an interface claim, and the claim needs the driver off
+(verified EBUSY otherwise, even for EP0). During that ~0.4 s window the
 headset's physical volume/mic controls are blind. Slow cadence plus
 tb-heal's trimmed exchange keeps the blind window at ~0.3% duty, so
 rolling the volume wheel during an update is essentially never hit.
 If you also run tb-heal manually or accept a longer blind window,
 `--interval 300` is a reasonable belt-and-braces setting.
 
+The cadence is adaptive (1.0.5): whenever the poll answers anything but
+`LINKED` - unlinked, wedged, dongle missing - the next poll is only
+10 s away. The wheel-blind window cannot matter in those states (the
+headset is not on the radio), and it is what makes walking back into
+range heal in seconds instead of at the next 120 s tick.
+
 ## Self-healing audio
 
 The dongle occasionally stops forwarding audio to the headset while
 everything PC-side is provably fine - sink streaming, unmuted, radio
-linked (a firmware quirk around stream transitions). tb-tray 1.0.3
-heals it:
+linked (a firmware quirk around stream transitions). tb-tray heals
+both failure modes seen in the wild:
 
 - when a poll sees the headset link again (`UNLINKED -> LINKED`), the
   dongle's audio card is automatically flipped to another profile and
-  back (~2 s) - fully closing and reopening its USB audio interface
-- **Kick audio** in the menu does the same on demand - one click
-  instead of the old Analog/Digital profile-flipping dance, for any
-  silent-while-streaming state
+  back (~2 s) - fully closing and reopening its USB audio interface.
+  With the adaptive cadence this fires within ~10 s of the headset
+  coming back into range, so the walk-away-and-return case recovers
+  without a two-minute dead window
+- when the dongle stops answering status queries at all (`WEDGED` -
+  a hung control interface, seen around link transitions; no PC-side
+  heal or profile flip can reach it), the tray issues a USB reset via
+  `tb-heal --reset-dongle` after 3 consecutive wedged polls (max once
+  per 5 min). The kernel re-enumerates the dongle, PipeWire rebuilds
+  its sink, the headset relinks, and the relink kick above reopens
+  the pipe
+- **Kick audio** in the menu does the profile flip on demand - one
+  click instead of the old Analog/Digital profile-flipping dance, for
+  any silent-while-streaming state
+- **Reset transmitter** in the menu does the USB reset on demand
 
 The kick is a full card-profile flip (`pactl set-card-profile` away
 and back) - the same remedy as manually switching Analog/Digital in
