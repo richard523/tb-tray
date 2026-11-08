@@ -3,10 +3,13 @@
 
 Ayatana AppIndicator companion to tb-heal: polls `tb-heal --json` -
 every 120 s while the headset is linked, but every 10 s whenever it is
-not (unlinked / wedged / dongle missing), so walking back into range
-is noticed within seconds, not at the next slow tick - and shows the
-headset battery as a tray icon - the percent drawn into the icon,
-color-coded - plus a status menu.
+not (unlinked / dongle missing), so walking back into range is
+noticed within seconds - a WEDGED transmitter is polled at 60 s and
+gets at most one auto usb reset per wedge epoch (a reset that does
+not clear the wedge only re-enumerates the USB audio - audible
+disconnects), after which auto-reset parks until a poll answers
+again - and shows the headset battery as a tray icon - the percent
+drawn into the icon, color-coded - plus a status menu.
 
 Icon:    green = linked, amber = charging, red = linked + <=20%,
          gray = not linked / transmitter / tooling problem
@@ -34,12 +37,19 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import AyatanaAppIndicator3 as AI  # noqa: E402
 from gi.repository import GLib, Gtk  # noqa: E402
 
-VERSION = "1.0.5"
+VERSION = "1.0.6"
 ICON_DIR = os.path.expanduser("~/.cache/tb-tray")
 LOW_BATT, REARM_BATT = 20, 25
 FAST_INTERVAL = 10          # poll cadence whenever the link is not up
+WEDGE_INTERVAL = 60         # wedged: polls answer to nothing until the
+                            # dongle is replugged, and every poll still
+                            # detaches/rebinds usbhid on it
 RESET_AFTER_WEDGED = 3      # consecutive wedged polls before a usb reset
 RESET_COOLDOWN = 300        # seconds between auto resets
+MAX_RESET_ATTEMPTS = 1      # per wedge epoch (661 live resets 11-04..07:
+                            # none cleared a wedge; each re-enumerates the
+                            # whole USB audio = ~2 s dead sound). Then
+                            # auto-reset parks until a poll answers
 COLORS = {"ok": "#3fb950", "charging": "#e3b341",
           "low": "#f85149", "off": "#8b949e"}
 
@@ -156,7 +166,12 @@ class Tray:
         self.timer_id = None
         self.fetching = False
         self.wedged_streak = 0
-        self.last_reset = 0.0
+        self.reset_attempts = 0
+        self.wedged_parked = False
+        # cooldown pre-served at startup: wedges outlive process
+        # restarts, and a freshly launched tray must not add one more
+        # reset to an epoch that already exhausted its attempt
+        self.last_reset = time.monotonic()
         self.ind = AI.Indicator.new("tb-tray", icon_path("off", "", 14),
                                     AI.IndicatorCategory.HARDWARE)
         self.ind.set_status(AI.IndicatorStatus.ACTIVE)
@@ -202,6 +217,9 @@ class Tray:
         self.ind.set_icon_full(path, "turtle beach battery")
         self.ind.set_label("%s%%" % txt if txt else "", "100%")
         line = status_text(st)
+        if st.get("state") == "WEDGED" and self.wedged_parked:
+            line = ("transmitter wedged - auto-reset parked, "
+                    "replug (or re-pair) the dongle; watching at 60 s")
         if st.get("_updated"):
             line += "  [%s]" % st["_updated"]
         self.item_status.set_label(line)
@@ -211,8 +229,12 @@ class Tray:
         print("tb-tray: %s" % line, flush=True)
         # linked -> slow tick; anything else -> fast tick, so a relink
         # is seen (and kicked) within FAST_INTERVAL, not at the next
-        # 120 s tick
-        self.schedule(self.interval if st.get("state") == "LINKED"
+        # 120 s tick - except WEDGED, which polls at WEDGE_INTERVAL
+        # (every wedge poll still churns the dongle's input devices;
+        # nothing PC-side changes until it answers again)
+        state = st.get("state")
+        self.schedule(self.interval if state == "LINKED"
+                      else WEDGE_INTERVAL if state == "WEDGED"
                       else FAST_INTERVAL)
 
     def schedule(self, delay):
@@ -233,9 +255,14 @@ class Tray:
         power-on and audio stays dead until the pipe is reopened.
         A dongle that stops answering at all (WEDGED - a hung control
         interface, seen around link transitions) is past what any
-        PC-side heal or profile flip can fix: after a few consecutive
-        wedged polls it gets usb-reset, which re-enumerates it and
-        lets the headset relink."""
+        PC-side heal or profile flip can fix. One auto usb reset per
+        wedge epoch is still tried (short wedges can clear), but live
+        data (2026-11-04..07: 661 auto resets, zero recoveries, an
+        epoch that survived a full re-enumeration) says resets do not
+        clear real wedges - they only re-enumerate the USB audio,
+        killing the sound for ~2 s every cooldown while the wedge
+        lasts. After MAX_RESET_ATTEMPTS the tray parks auto-reset and
+        asks for a physical replug, until a poll answers again."""
         state = st.get("state")
         linked = state == "LINKED"
         if self.prev_link is not None and linked and not self.prev_link:
@@ -246,14 +273,36 @@ class Tray:
         if state == "WEDGED":
             self.wedged_streak += 1
             if self.wedged_streak >= RESET_AFTER_WEDGED and \
-                    time.monotonic() - self.last_reset >= RESET_COOLDOWN:
-                self.last_reset = time.monotonic()
-                self.wedged_streak = 0
-                threading.Thread(target=self.reset_dongle,
-                                 args=("wedged %d polls in a row"
-                                       % RESET_AFTER_WEDGED,),
-                                 daemon=True).start()
+                    not self.wedged_parked:
+                if self.reset_attempts < MAX_RESET_ATTEMPTS and \
+                        time.monotonic() - self.last_reset >= \
+                        RESET_COOLDOWN:
+                    self.last_reset = time.monotonic()
+                    self.reset_attempts += 1
+                    threading.Thread(target=self.reset_dongle,
+                                     args=("wedged %d polls in a row"
+                                           % RESET_AFTER_WEDGED,),
+                                     daemon=True).start()
+                elif self.reset_attempts >= MAX_RESET_ATTEMPTS:
+                    self.wedged_parked = True
+                    print("tb-tray: wedge survived %d reset attempt(s) "
+                          "- auto-reset parked; replug / re-pair the "
+                          "dongle" % self.reset_attempts, flush=True)
+                    subprocess.run(
+                        ["notify-send", "-u", "critical", "-i",
+                         "audio-headset-symbolic",
+                         "Turtle Beach transmitter wedged",
+                         "the usb reset could not revive it - unplug "
+                         "and replug the transmitter; the tray keeps "
+                         "watching (60 s, auto-reset parked)"],
+                        capture_output=True)
         else:
+            if (self.wedged_parked or self.reset_attempts) and \
+                    st.get("ok"):
+                print("tb-tray: wedge cleared (state %s) - auto-reset "
+                      "re-armed" % state, flush=True)
+                self.wedged_parked = False
+                self.reset_attempts = 0
             self.wedged_streak = 0
 
     def kick_audio(self, reason):
@@ -388,8 +437,10 @@ def already_running():
         try:
             with open("/proc/%s/cmdline" % pid, "rb") as f:
                 argv = f.read().split(b"\0")
-            if argv and os.path.basename(argv[0].decode(errors="replace")) \
-                    == "tb-tray":
+            # argv[0] is "python3" under the shebang - the script only
+            # appears later in argv, so scan the whole cmdline
+            if any(os.path.basename(a.decode(errors="replace"))
+                   == "tb-tray" for a in argv if a):
                 return True
         except OSError:
             continue
