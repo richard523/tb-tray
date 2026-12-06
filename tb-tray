@@ -49,6 +49,16 @@ v1.0.8 - detect the headset turning off, auto-heal its return:
                        were exactly that artifact), and at most once
                        per KICK_COOLDOWN.
 
+  sink muted           v1.0.9: the PipeWire-side mute of the TB sink
+                       (the only mute the PC can see; the headset's
+                       own hardware mute state is being mapped from
+                       the dongle's raw GSI keys - tb-heal's gsi_kvp)
+                       toasts once when it flips to muted, shows MUTE
+                       in the label + status and offers one-click
+                       Unmute. No auto-unmute: a deliberate mute must
+                       be allowed to stand (the relink heal still
+                       unmutes at power-on, where intent is clear).
+
 Icon:    green = linked, amber = charging, red = linked + <=20%,
          gray = not linked / transmitter / tooling problem
 Label:   "90%" next to the icon (where the shell supports labels)
@@ -75,7 +85,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import AyatanaAppIndicator3 as AI  # noqa: E402
 from gi.repository import GLib, Gtk  # noqa: E402
 
-VERSION = "1.0.8"
+VERSION = "1.0.9"
 ICON_DIR = os.path.expanduser("~/.cache/tb-tray")
 LOW_BATT, REARM_BATT = 20, 25
 FAST_INTERVAL = 10          # poll cadence whenever the link is not up
@@ -179,6 +189,8 @@ def status_text(st):
         s = "transmitter not on USB"
     else:
         s = "%s: %s" % (name, state)
+    if st.get("sink_muted"):
+        s += " - OUTPUT MUTED (tray menu: Unmute)"
     if st.get("healed"):
         s += " (healed: %s)" % "; ".join(st["healed"])
     return s
@@ -224,6 +236,7 @@ class Tray:
         self.wedge_toasted = False         # persistent-epoch replug toast
         self.last_auto_kick = 0.0          # flap-clear kick cooldown
         self._self_reset_at = None         # our own reset, for the guard
+        self.prev_muted = None             # sink-mute transition tracking
         self._last_line = None             # last journaled status (no
         self._heartbeat = 0.0              # timestamp) + 30 min heartbeat
         self._usb_key = self._dongle_key()
@@ -250,6 +263,10 @@ class Tray:
         item.connect("activate", lambda *_: threading.Thread(
             target=self.kick_audio, args=("manual",),
             daemon=True).start())
+        menu.append(item)
+        item = Gtk.MenuItem(label="Unmute output")
+        item.connect("activate", lambda *_: threading.Thread(
+            target=self.unmute_output, daemon=True).start())
         menu.append(item)
         item = Gtk.MenuItem(label="Reset transmitter (hard fix)")
         item.connect("activate", lambda *_: threading.Thread(
@@ -314,12 +331,17 @@ class Tray:
         kind, txt, fs = icon_for(st)
         path = icon_path(kind, txt, fs)
         self.ind.set_icon_full(path, "turtle beach battery")
-        self.ind.set_label("%s%%" % txt if txt else "", "100%")
+        # MUTE in the label when the sink is muted - a muted default
+        # sink is a silent-death state that must not read as battery
+        # business as usual
+        self.ind.set_label("MUTE" if st.get("sink_muted")
+                           else ("%s%%" % txt if txt else ""), "100%")
         base = status_text(st)
         line = base + ("  [%s]" % st["_updated"] if st.get("_updated") else "")
         self.item_status.set_label(line)
         self.ind.set_tooltip_full(path, "Turtle Beach", line)
         self.low_battery(st)
+        self.mute_changed(st)
         self.state_changed(st)
         now = time.monotonic()
         # journal: on real change + a 30 min liveness heartbeat. The
@@ -389,6 +411,8 @@ class Tray:
             elif not self.wedge_toasted \
                     and now - self.wedge_since >= WEDGE_TOAST_AFTER:
                 self.wedge_toasted = True
+                print("tb-tray: wedge persists %d+ min - replug advice "
+                      "sent" % (WEDGE_TOAST_AFTER // 60), flush=True)
                 self._toast("Turtle Beach transmitter stuck",
                             "unresponsive for %d+ min - unplug the dongle "
                             "~10 s and replug it; the only thing that clears "
@@ -519,6 +543,23 @@ class Tray:
         except OSError as e:
             print("tb-tray: kick failed: %s" % e, flush=True)
 
+    def unmute_output(self):
+        """One-click unmute of the TB sink (menu)."""
+        name = self.st.get("sink")
+        if not name:
+            print("tb-tray: unmute: no sink known yet", flush=True)
+            return
+        try:
+            rc = subprocess.run(["pactl", "set-sink-mute", name, "0"],
+                                 capture_output=True, text=True, timeout=5)
+            ok = rc.returncode == 0
+            print("tb-tray: unmute %s (%s)" % (
+                "ok" if ok else (rc.stderr.strip() or "failed"), name),
+                flush=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            print("tb-tray: unmute failed: %s" % e, flush=True)
+        self.refresh()
+
     def reset_dongle(self, reason):
         """USB-reset the transmitter via tb-heal --reset-dongle: the
         kernel re-enumerates it, PipeWire rebuilds its sink, the
@@ -543,6 +584,25 @@ class Tray:
                                capture_output=True)
         except (OSError, subprocess.SubprocessError) as e:
             print("tb-tray: transmitter reset failed: %s" % e, flush=True)
+
+    def mute_changed(self, st):
+        """Detect the PipeWire-side mute of the TB sink (the only mute
+        the PC can see): toast once per muted stint, journal both
+        directions. No auto-unmute - a deliberate mute (keyboard, an
+        app) must be allowed to stand; the relink heal still unmutes
+        at power-on, where intent is unambiguous."""
+        muted = st.get("sink_muted")
+        if not isinstance(muted, bool):
+            return                      # no sink / not measurable
+        if muted and self.prev_muted is False:
+            print("tb-tray: TB output was muted (sink mute) - unmute "
+                  "from the tray menu if that wasn't you", flush=True)
+            self._toast("Turtle Beach output muted",
+                        "the sink was just muted - if that wasn't you, "
+                        "use 'Unmute output' in the tray menu")
+        elif not muted and self.prev_muted is True:
+            print("tb-tray: TB output unmuted", flush=True)
+        self.prev_muted = muted
 
     def low_battery(self, st):
         """One toast when the battery crosses LOW_BATT, rearmed at
