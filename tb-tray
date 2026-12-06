@@ -13,15 +13,47 @@ re-enumerating the whole USB audio card (~2 s dead sound) - so
 auto-reset is DISABLED (v1.0.7, after the 2026-11-16 storm: 138
 resets + 138 profile-flip kicks in one day = an audible disconnect
 every ~5 min). The wedge fix is physical: unplug the dongle ~10 s,
-replug; the tray toasts once per wedge epoch. Shows the headset
-battery as a tray icon - the percent drawn into the icon,
-color-coded - plus a status menu.
+replug; since 2026-11-23 epochs mostly self-clear in minutes, so
+v1.0.8 toasts that advice only when an epoch persists 15+ min (six
+critical replug toasts in one evening was spam, not signal).
+
+v1.0.8 - detect the headset turning off, auto-heal its return:
+
+  LINKED -> UNLINKED   toast once per stint: "turned off - power it
+                       back on, audio restores automatically" (with a
+                       battery-died hint when the last battery read
+                       <=20%). Nothing PC-side can power the headset
+                       on (verified 2026-10-28: no wake channel), so
+                       detection + a clear next step is the whole
+                       PC-side fix.
+  UNLINKED -> LINKED   headset powered back on: kick the audio pipe
+                       (the dongle fumbles the power-on resume race),
+                       then one tb-heal pass in heal mode - a relink
+                       is an explicit "use the headset" signal, so
+                       restoring the default sink / unmute there
+                       cannot fight deliberate output switching - then
+                       a confirmation toast.
+  WEDGED -> LINKED     transmitter flap recovered. Wedge epochs
+                       cluster around link transitions (10-28/10-29
+                       docs), so the UNLINKED phase of a real
+                       off/on churn hides inside the epoch (the
+                       control channel times out while the radio
+                       churns; every answered poll said LINKED all
+                       evening while the user heard audio die). Treat
+                       the clear as a link re-establishment and kick
+                       - but ONLY while a stream is live on the sink
+                       (an idle sink suspends and reopens its pipe on
+                       the next stream anyway; kicking with nobody
+                       listening is pure churn), never within 120 s
+                       of our own reset (the 11-16 storm's 138 kicks
+                       were exactly that artifact), and at most once
+                       per KICK_COOLDOWN.
 
 Icon:    green = linked, amber = charging, red = linked + <=20%,
          gray = not linked / transmitter / tooling problem
 Label:   "90%" next to the icon (where the shell supports labels)
 Menu:    live status line / Refresh now / Copy status / Run tb-heal /
-         Kick audio / Quit
+         Kick audio / Reset transmitter / Quit
 
 Polling is report-only by default (--no-heal): a long-running daemon
 that heals every cycle would fight deliberate output switching. Pass
@@ -43,7 +75,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import AyatanaAppIndicator3 as AI  # noqa: E402
 from gi.repository import GLib, Gtk  # noqa: E402
 
-VERSION = "1.0.7"
+VERSION = "1.0.8"
 ICON_DIR = os.path.expanduser("~/.cache/tb-tray")
 LOW_BATT, REARM_BATT = 20, 25
 FAST_INTERVAL = 10          # poll cadence whenever the link is not up
@@ -54,6 +86,16 @@ WEDGE_INTERVAL = 300        # wedged: polls answer to nothing until the
                             # poll) - so back off; a 5 s sysfs watch polls
                             # immediately on a replug instead
 REPLUG_WATCH = 5            # seconds between dongle-presence checks
+WEDGE_TOAST_AFTER = 900     # a wedge epoch gets the critical replug toast
+                            # only after it persists this long - flaps
+                            # self-clear in minutes (nightly since 11-23)
+KICK_COOLDOWN = 600         # min seconds between automatic flap-clear
+                            # kicks, so no pathological pattern can ever
+                            # re-manufacture the 11-16 kick storm
+SELF_RESET_GUARD = 120      # never stack a flap-clear kick onto our own
+                            # reset (it already re-enumerated the card)
+HEARTBEAT = 1800            # journal liveness line every 30 min in
+                            # steady state; other lines print on change
 # Auto USB reset is DISABLED: 800+ live resets (11-04..16) never cleared
 # a wedge, and each re-enumerates the whole USB audio card (~2 s dead
 # sound). The only proven cure is a physical replug - the hub's
@@ -81,7 +123,7 @@ def icon_path(kind, txt, fs):
         y = 12 + fs * 0.36
         with open(path, "w") as f:
             f.write(ICON_SVG.format(color=COLORS[kind], txt=txt or "&#8212;",
-                                     fs=fs, y=round(y, 1)))
+                                    fs=fs, y=round(y, 1)))
     return path
 
 
@@ -113,12 +155,13 @@ def status_text(st):
         if st.get("wired_usb"):
             s += " - on the charge cable"
     elif state == "UNLINKED":
-        s = ("%s: NOT LINKED (headset off or out of range), "
-             "last battery %s" % (name, pct))
+        s = ("""%s: NOT LINKED (headset off or out of range), """
+             """last battery %s""" % (name, pct))
     elif state == "WEDGED":
-        s = ("transmitter wedged - unplug & replug the dongle "
-             "(auto-reset off: never clears it, drops audio ~2 s); "
-             "watching at %d s + on replug" % WEDGE_INTERVAL)
+        s = ("transmitter not answering - usually a flap that self-clears; "
+             "if it persists, unplug the dongle ~10 s and replug (auto-reset "
+             "off: never clears it, drops audio ~2 s); watching at %d s + on "
+             "replug" % WEDGE_INTERVAL)
     elif state == "NO_SINK":
         s = "dongle present but its sound card is not up yet"
     elif state == "BUSY":
@@ -177,8 +220,12 @@ class Tray:
         self.prev_state = None
         self.timer_id = None
         self.fetching = False
-        self.wedged = False
-        self._last_line = None
+        self.wedge_since = None            # epoch start, None when clear
+        self.wedge_toasted = False         # persistent-epoch replug toast
+        self.last_auto_kick = 0.0          # flap-clear kick cooldown
+        self._self_reset_at = None         # our own reset, for the guard
+        self._last_line = None             # last journaled status (no
+        self._heartbeat = 0.0              # timestamp) + 30 min heartbeat
         self._usb_key = self._dongle_key()
         threading.Thread(target=self._replug_watch, daemon=True).start()
         self.ind = AI.Indicator.new("tb-tray", icon_path("off", "", 14),
@@ -255,21 +302,32 @@ class Tray:
                     flush=True)
                 self.refresh()
 
+    def _toast(self, title, body, critical=False, icon="audio-headset-symbolic"):
+        cmd = ["notify-send", "-i", icon]
+        if critical:
+            cmd += ["-u", "critical"]
+        cmd += [title, body]
+        subprocess.run(cmd, capture_output=True)
+
     def apply(self, st):
         self.st = st
         kind, txt, fs = icon_for(st)
         path = icon_path(kind, txt, fs)
         self.ind.set_icon_full(path, "turtle beach battery")
         self.ind.set_label("%s%%" % txt if txt else "", "100%")
-        line = status_text(st)
-        if st.get("_updated"):
-            line += "  [%s]" % st["_updated"]
+        base = status_text(st)
+        line = base + ("  [%s]" % st["_updated"] if st.get("_updated") else "")
         self.item_status.set_label(line)
         self.ind.set_tooltip_full(path, "Turtle Beach", line)
         self.low_battery(st)
         self.state_changed(st)
-        if line != self._last_line:      # journal: transitions only, not
-            self._last_line = line       # every 300 s wedge poll
+        now = time.monotonic()
+        # journal: on real change + a 30 min liveness heartbeat. The
+        # [HH:MM] suffix must not defeat the change detection - v1.0.7
+        # compared the full line, so every single poll logged.
+        if base != self._last_line or now - self._heartbeat >= HEARTBEAT:
+            self._last_line = base
+            self._heartbeat = now
             print("tb-tray: %s" % line, flush=True)
         # linked -> slow tick; anything else -> fast tick, so a relink
         # is seen (and kicked) within FAST_INTERVAL, not at the next
@@ -294,40 +352,129 @@ class Tray:
         return GLib.SOURCE_REMOVE
 
     def state_changed(self, st):
-        """Kick the dongle's audio pipe once when the headset links again
-        after being UNLINKED - the dongle fumbles stream transitions
-        around a headset power-on and audio stays dead until the pipe
-        is reopened. NOT on WEDGED->LINKED: there the audio path was
-        never torn down, and during the 2026-11-16 reset storm every
-        wedge->LINKED flap fired a 2 s profile flip (138 of them).
-        A wedged dongle is past any PC-side fix - toast once per epoch
-        and ask for a physical replug; auto-reset is disabled (800+
-        resets, zero recoveries, each ~2 s dead sound)."""
+        """Link-transition detection + healing, on every observed poll
+        state change. The RACE poll is the only link sensor that exists
+        (no passive signal on the bus: the dongle is a radio station and
+        keeps streaming whether or not anyone listens; ALSA/sysfs expose
+        nothing link-related), so the poll cadence bounds detection."""
         state = st.get("state")
-        if self.prev_state == "UNLINKED" and state == "LINKED":
-            threading.Thread(target=self.kick_audio,
-                             args=("link re-established",),
-                             daemon=True).start()
-        if state == "WEDGED" and not self.wedged:
-            self.wedged = True
-            print("tb-tray: transmitter wedged - auto-reset disabled "
-                  "(never clears a wedge, drops audio ~2 s each); "
-                  "watching at %d s + on replug" % WEDGE_INTERVAL,
-                  flush=True)
-            subprocess.run(
-                ["notify-send", "-u", "critical", "-i",
-                 "audio-headset-symbolic",
-                 "Turtle Beach transmitter wedged",
-                 "unplug the dongle ~10 s and replug it - the only thing "
-                 "that clears it (no auto-reset: 800+ resets never worked "
-                 "and each killed audio ~2 s); the tray keeps watching"],
-                capture_output=True)
-        elif state != "WEDGED":
-            if self.wedged:
-                print("tb-tray: wedge cleared (state %s)" % state,
+        prev = self.prev_state
+        batt = st.get("battery")
+        now = time.monotonic()
+
+        if state == "UNLINKED" and prev not in (None, "UNLINKED"):
+            print("tb-tray: headset turned off / link lost (last battery %s%%)"
+                  % (batt if batt is not None else "?"), flush=True)
+            if batt is not None and batt <= LOW_BATT and not st.get("charging"):
+                self._toast("Turtle Beach turned off",
+                            "battery was %d%% - probably died. Charge the "
+                            "headset, then power it on; audio restores "
+                            "automatically when it reconnects" % batt)
+            else:
+                self._toast("Turtle Beach turned off",
+                            "headset not linked anymore - power it back on; "
+                            "audio restores automatically when it reconnects")
+        if prev == "UNLINKED" and state == "LINKED":
+            threading.Thread(target=self._relink_heal, args=(st,),
+                            daemon=True).start()
+
+        if state == "WEDGED":
+            if self.wedge_since is None:
+                self.wedge_since = now
+                self.wedge_toasted = False
+                print("tb-tray: transmitter wedged - watching at %d s; replug "
+                      "toast only if it persists %d s (flaps usually "
+                      "self-clear)" % (WEDGE_INTERVAL, WEDGE_TOAST_AFTER),
                       flush=True)
-            self.wedged = False
+            elif not self.wedge_toasted \
+                    and now - self.wedge_since >= WEDGE_TOAST_AFTER:
+                self.wedge_toasted = True
+                self._toast("Turtle Beach transmitter stuck",
+                            "unresponsive for %d+ min - unplug the dongle "
+                            "~10 s and replug it; the only thing that clears "
+                            "a stuck epoch (no auto-reset: 800+ resets never "
+                            "worked, each dropped audio ~2 s). The tray keeps "
+                            "watching" % (WEDGE_TOAST_AFTER // 60),
+                            critical=True)
+        elif self.wedge_since is not None:
+            duration = int(now - self.wedge_since)
+            self.wedge_since = None
+            self.wedge_toasted = False
+            if prev == "WEDGED" and state == "LINKED":
+                if self._self_reset_at is not None \
+                        and now - self._self_reset_at < SELF_RESET_GUARD:
+                    print("tb-tray: wedge cleared after ~%d s (own reset just "
+                          "re-enumerated the card - no kick)" % duration,
+                          flush=True)
+                elif now - self.last_auto_kick < KICK_COOLDOWN:
+                    print("tb-tray: wedge cleared after ~%d s (kick cooldown "
+                          "- no kick)" % duration, flush=True)
+                elif self.tb_stream_active():
+                    self.last_auto_kick = now
+                    print("tb-tray: wedge cleared after ~%d s - reopening "
+                          "the audio pipe (stream live; the UNLINKED phase "
+                          "of the link churn hides inside the wedge)" %
+                          duration, flush=True)
+                    threading.Thread(target=self.kick_audio,
+                                     args=("transmitter flap cleared",),
+                                     daemon=True).start()
+                    self._toast("Turtle Beach recovered",
+                                "transmitter answered again - audio pipe "
+                                "reopened automatically")
+                else:
+                    print("tb-tray: wedge cleared after ~%d s (no stream "
+                          "playing - no kick; the next stream reopens the "
+                          "pipe)" % duration, flush=True)
+            else:
+                print("tb-tray: wedge cleared after ~%d s (state %s)"
+                      % (duration, state), flush=True)
         self.prev_state = state
+
+    def tb_stream_active(self):
+        """True if a stream is currently playing on the Turtle Beach
+        sink - the only PC-side proxy for 'someone is listening right
+        now' (the dongle forwards or not with everything else PC-side
+        clean, documented 2026-10-28)."""
+        try:
+            r = subprocess.run(["pactl", "list", "sinks"],
+                               capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        cur = None
+        for line in r.stdout.splitlines():
+            ls = line.strip()
+            if ls.startswith("Name: "):
+                cur = ls.split(": ", 1)[1]
+            elif cur and "Turtle_Beach" in cur and ls.startswith("State: "):
+                return ls.split(": ", 1)[1].strip() == "running"
+        return False
+
+    def _relink_heal(self, st):
+        """Headset powered back on: reopen the audio pipe, then one
+        tb-heal pass in heal mode (a relink is an explicit 'use the
+        headset' - restoring the default sink / unmute there cannot
+        fight deliberate output switching), then confirm."""
+        self.kick_audio("link re-established")
+        self.heal_once()
+        batt = st.get("battery")
+        self._toast("Turtle Beach back",
+                    "headset re-linked - audio restored automatically"
+                    + (" (battery %d%%)" % batt if batt is not None else ""))
+
+    def heal_once(self):
+        """One tb-heal pass in heal mode: default sink / unmute /
+        volume floor. Returns the action list."""
+        try:
+            r = subprocess.run(["tb-heal", "--json"], capture_output=True,
+                               text=True, timeout=20)
+            healed = (json.loads(r.stdout).get("healed")
+                      if r.stdout else None) or []
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            print("tb-tray: heal pass failed: %s" % e, flush=True)
+            return []
+        if healed:
+            print("tb-tray: healed: %s" % "; ".join(healed), flush=True)
+        return healed
 
     def kick_audio(self, reason):
         """Full card-profile flip - closes and reopens the dongle's
@@ -376,6 +523,7 @@ class Tray:
         """USB-reset the transmitter via tb-heal --reset-dongle: the
         kernel re-enumerates it, PipeWire rebuilds its sink, the
         headset relinks - and the relink kick reopens the audio pipe."""
+        self._self_reset_at = time.monotonic()
         try:
             r = subprocess.run(["tb-heal", "--reset-dongle", "--json"],
                                capture_output=True, text=True, timeout=40)
@@ -386,8 +534,7 @@ class Tray:
             except (ValueError, AttributeError):
                 detail = (r.stdout or r.stderr).strip()[:120]
             print("tb-tray: transmitter usb reset (%s): %s"
-                  % (reason, detail or ("ok" if ok else "failed")),
-                  flush=True)
+                  % (reason, detail or ("ok" if ok else "failed")), flush=True)
             if ok:
                 subprocess.run(["notify-send", "-i", "audio-headset-symbolic",
                                 "Turtle Beach",
@@ -481,7 +628,8 @@ def main():
                          "is down, so a relink is kicked within seconds")
     ap.add_argument("--heal", action="store_true",
                     help="also keep the TB sink default/unmuted each poll "
-                         "(default: report only)")
+                         "(default: report only; relink transitions always "
+                         "heal once)")
     ap.add_argument("--version", action="version",
                     version="tb-tray %s" % VERSION)
     args = ap.parse_args()
