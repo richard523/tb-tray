@@ -4,8 +4,10 @@
 Ayatana AppIndicator companion to tb-heal: polls `tb-heal --json` -
 every 120 s while the headset is linked, but every 10 s whenever it is
 not linked (unlinked / dongle missing), so walking back into range is
-noticed within seconds. A WEDGED transmitter is polled at 300 s only,
-plus immediately when the dongle is replugged (a 5 s sysfs watch):
+noticed within seconds. A WEDGED transmitter is polled at 300 s when
+idle but 90 s while audio streams (a live listener is waiting for the
+recovery - 2026-12-05 lesson), plus immediately when the dongle is
+replugged (a 5 s sysfs watch):
 every poll detaches/rebinds usbhid on the dongle for ~0.4 s (evdev
 clients see a disconnect per poll), and no PC-side reset clears a
 wedge - 800+ live USBDEVFS_RESETs, zero recoveries, each one
@@ -85,16 +87,23 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import AyatanaAppIndicator3 as AI  # noqa: E402
 from gi.repository import GLib, Gtk  # noqa: E402
 
-VERSION = "1.0.9"
+VERSION = "1.0.10"
 ICON_DIR = os.path.expanduser("~/.cache/tb-tray")
 LOW_BATT, REARM_BATT = 20, 25
 FAST_INTERVAL = 10          # poll cadence whenever the link is not up
-WEDGE_INTERVAL = 300        # wedged: polls answer to nothing until the
+WEDGE_INTERVAL = 300        # wedged + idle: polls answer to nothing until the
                             # dongle is replugged, and every poll still
                             # detaches/rebinds usbhid on it (~0.4 s of dead
                             # physical controls + one evdev disconnect per
                             # poll) - so back off; a 5 s sysfs watch polls
                             # immediately on a replug instead
+WEDGE_STREAM_INTERVAL = 90   # wedged while audio streams: the user is
+                            # listening and waiting for recovery (the
+                            # 2026-12-05 live off/on churn sat in a wedge -
+                            # at 300 s the recovery would have been seen up
+                            # to 5 min late); each wedge poll costs the same
+                            # ~0.4 s usbhid churn regardless of cadence, so
+                            # only the long idle megawedge keeps 300 s
 REPLUG_WATCH = 5            # seconds between dongle-presence checks
 WEDGE_TOAST_AFTER = 900     # a wedge epoch gets the critical replug toast
                             # only after it persists this long - flaps
@@ -170,8 +179,9 @@ def status_text(st):
     elif state == "WEDGED":
         s = ("transmitter not answering - usually a flap that self-clears; "
              "if it persists, unplug the dongle ~10 s and replug (auto-reset "
-             "off: never clears it, drops audio ~2 s); watching at %d s + on "
-             "replug" % WEDGE_INTERVAL)
+             "off: never clears it, drops audio ~2 s); watching (%d s while "
+             "audio streams, else %d s) + on replug"
+             % (WEDGE_STREAM_INTERVAL, WEDGE_INTERVAL))
     elif state == "NO_SINK":
         s = "dongle present but its sound card is not up yet"
     elif state == "BUSY":
@@ -357,9 +367,20 @@ class Tray:
         # (every wedge poll still churns the dongle's input devices;
         # nothing PC-side changes until it answers again)
         state = st.get("state")
-        self.schedule(self.interval if state == "LINKED"
-                      else WEDGE_INTERVAL if state == "WEDGED"
-                      else FAST_INTERVAL)
+        if state == "LINKED":
+            delay = self.interval
+        elif state == "WEDGED":
+            # 2026-12-05 live lesson: an off/on churn hides inside a wedge
+            # (the control channel times out while the radio churns), and
+            # at 300 s the recovery+kick lands up to 5 min after the user
+            # powered the headset back on. While a stream is live someone
+            # is listening - poll fast; idle epochs keep the slow cadence
+            # (nothing to restore until the next stream opens the pipe).
+            delay = (WEDGE_STREAM_INTERVAL if self.tb_stream_active()
+                     else WEDGE_INTERVAL)
+        else:
+            delay = FAST_INTERVAL
+        self.schedule(delay)
 
     def schedule(self, delay):
         """One pending poll timer at a time; each poll schedules the
@@ -404,10 +425,11 @@ class Tray:
             if self.wedge_since is None:
                 self.wedge_since = now
                 self.wedge_toasted = False
-                print("tb-tray: transmitter wedged - watching at %d s; replug "
-                      "toast only if it persists %d s (flaps usually "
-                      "self-clear)" % (WEDGE_INTERVAL, WEDGE_TOAST_AFTER),
-                      flush=True)
+                print("tb-tray: transmitter wedged - watching at %d s "
+                      "(streaming) / %d s (idle); replug toast only if it "
+                      "persists %d s (flaps usually self-clear)"
+                      % (WEDGE_STREAM_INTERVAL, WEDGE_INTERVAL,
+                         WEDGE_TOAST_AFTER), flush=True)
             elif not self.wedge_toasted \
                     and now - self.wedge_since >= WEDGE_TOAST_AFTER:
                 self.wedge_toasted = True
