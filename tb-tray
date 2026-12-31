@@ -103,7 +103,7 @@ from gi.repository import AyatanaAppIndicator3 as AI  # noqa: E402
 from gi.repository import GLib, Gtk  # noqa: E402
 from gi.repository import Gio  # noqa: E402
 
-VERSION = "1.0.12"
+VERSION = "1.0.16"
 ICON_DIR = os.path.expanduser("~/.cache/tb-tray")
 LOW_BATT, REARM_BATT = 20, 25
 FAST_INTERVAL = 10          # poll cadence whenever the link is not up
@@ -128,6 +128,8 @@ WEDGE_STREAM_INTERVAL = 90   # wedged while audio streams: the user is
                             # ~0.4 s usbhid churn regardless of cadence, so
                             # only the long idle megawedge keeps 300 s
 REPLUG_WATCH = 5            # seconds between dongle-presence checks
+HOTPLUG_RETRY_INTERVAL = 30 # bounded status checks after a physical plug
+HOTPLUG_MAX_RETRIES = 3     # initial check + three retries over ~90 s
 WEDGE_TOAST_AFTER = 900     # a wedge epoch gets the critical replug toast
                             # only after it persists this long - flaps
                             # self-clear in minutes (nightly since 11-23)
@@ -136,6 +138,12 @@ KICK_COOLDOWN = 600         # min seconds between automatic flap-clear
                             # re-manufacture the 11-16 kick storm
 SELF_RESET_GUARD = 120      # never stack a flap-clear kick onto our own
                             # reset (it already re-enumerated the card)
+GAME_EVENTS = ("/sys/fs/cgroup/user.slice/user-1000.slice/"
+               "user@1000.service/game.slice/cgroup.events")
+GAME_RECHECK = 30           # v1.0.13: while a game runs, timed polls are
+                            # skipped (each one detaches usbhid = an input
+                            # hotplug that hitched Deadlock every 5 min,
+                            # 2026-12-14); recheck the slice this often
 HEARTBEAT = 1800            # journal liveness line every 30 min in
                             # steady state; other lines print on change
 # Auto USB reset is DISABLED: 800+ live resets (11-04..16) never cleared
@@ -257,6 +265,16 @@ def fetch(heal):
 
 # ---------------------------------------------------------------- tray
 
+def game_running():
+    """True while anything runs in game.slice (Steam games): no timed
+    poll then - the usbhid detach makes the game rescan input devices."""
+    try:
+        with open(GAME_EVENTS) as f:
+            return "populated 1" in f.read()
+    except OSError:
+        return False
+
+
 class Tray:
     def __init__(self, interval, heal):
         self.interval, self.heal = interval, heal
@@ -273,6 +291,9 @@ class Tray:
         self._last_line = None             # last journaled status (no
         self._heartbeat = 0.0              # timestamp) + 30 min heartbeat
         self._usb_key = self._dongle_key()
+        self._hotplug_pending = False     # active bounded retry window
+        self._hotplug_armed = False       # plug intent; heal on first LINKED
+        self._hotplug_retries = 0
         threading.Thread(target=self._replug_watch, daemon=True).start()
         # v1.0.12: no indicator here - it is created by host_up_event()
         # only once the StatusNotifier watcher is on the bus, so the
@@ -385,6 +406,16 @@ class Tray:
             key = self._dongle_key()
             if key != self._usb_key:
                 self._usb_key = key
+                if key is not None:
+                    # A physical insertion/re-enumeration is an explicit
+                    # request to use the headset. Keep the retry window
+                    # bounded; ordinary wedge recovery keeps its old gates.
+                    self._hotplug_pending = True
+                    self._hotplug_armed = True
+                    self._hotplug_retries = 0
+                else:
+                    self._hotplug_pending = False
+                    self._hotplug_armed = False
                 print("tb-tray: dongle %s - polling now" % (
                     "replugged/re-enumerated" if key else "unplugged"),
                     flush=True)
@@ -462,6 +493,18 @@ class Tray:
                      else WEDGE_INTERVAL)
         else:
             delay = FAST_INTERVAL
+        if st.get("state") == "NO_DONGLE":
+            self._hotplug_pending = False
+            self._hotplug_armed = False
+        elif self._hotplug_pending:
+            if self._hotplug_retries >= HOTPLUG_MAX_RETRIES:
+                self._hotplug_pending = False
+                print("tb-tray: fresh dongle did not link after %d retries - "
+                      "keeping current output; a later LINKED poll will still "
+                      "heal" % HOTPLUG_MAX_RETRIES, flush=True)
+            else:
+                self._hotplug_retries += 1
+                delay = HOTPLUG_RETRY_INTERVAL
         self.schedule(delay)
 
     def schedule(self, delay):
@@ -473,6 +516,11 @@ class Tray:
 
     def _on_timer(self):
         self.timer_id = None
+        # Only the bounded, explicit hotplug window may poll during a game;
+        # ordinary timed polls stay skipped to avoid input hotplug hitches.
+        if game_running() and not self._hotplug_pending:
+            self.schedule(GAME_RECHECK)
+            return GLib.SOURCE_REMOVE
         self.refresh()
         return GLib.SOURCE_REMOVE
 
@@ -499,7 +547,14 @@ class Tray:
                 self._toast("Turtle Beach turned off",
                             "headset not linked anymore - power it back on; "
                             "audio restores automatically when it reconnects")
-        if prev == "UNLINKED" and state == "LINKED":
+        hotplug_link = self._hotplug_armed and state == "LINKED"
+        if hotplug_link:
+            self._hotplug_pending = False
+            self._hotplug_armed = False
+            print("tb-tray: fresh dongle linked - routing audio", flush=True)
+            threading.Thread(target=self._hotplug_heal, args=(st,),
+                            daemon=True).start()
+        elif prev == "UNLINKED" and state == "LINKED":
             threading.Thread(target=self._relink_heal, args=(st,),
                             daemon=True).start()
 
@@ -528,7 +583,10 @@ class Tray:
             duration = int(now - self.wedge_since)
             self.wedge_since = None
             self.wedge_toasted = False
-            if prev == "WEDGED" and state == "LINKED":
+            if hotplug_link:
+                print("tb-tray: fresh dongle cleared its initial wedge",
+                      flush=True)
+            elif prev == "WEDGED" and state == "LINKED":
                 if self._self_reset_at is not None \
                         and now - self._self_reset_at < SELF_RESET_GUARD:
                     print("tb-tray: wedge cleared after ~%d s (own reset just "
@@ -577,6 +635,17 @@ class Tray:
                 return ls.split(": ", 1)[1].strip() == "running"
         return False
 
+    def _hotplug_heal(self, st):
+        """A physical dongle insertion is an explicit request to use the
+        headset. The card is newly enumerated, so route/unmute without
+        the power-on profile-flip kick; tb-heal still refuses to heal
+        unless the link is up."""
+        self.heal_once()
+        batt = st.get("battery")
+        self._toast("Turtle Beach connected",
+                    "dongle linked - audio routed automatically"
+                    + (" (battery %d%%)" % batt if batt is not None else ""))
+
     def _relink_heal(self, st):
         """Headset powered back on: reopen the audio pipe, then one
         tb-heal pass in heal mode (a relink is an explicit 'use the
@@ -595,11 +664,22 @@ class Tray:
         try:
             r = subprocess.run(["tb-heal", "--json"], capture_output=True,
                                text=True, timeout=20)
-            healed = (json.loads(r.stdout).get("healed")
-                      if r.stdout else None) or []
+            status = json.loads(r.stdout) if r.stdout else {}
+            healed = status.get("healed") or []
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             print("tb-tray: heal pass failed: %s" % e, flush=True)
             return []
+        if status.get("sink_default") and status.get("sink"):
+            try:
+                note = subprocess.run(
+                    ["audio-router", "note", status["sink"],
+                     "--reason", "tb-tray"],
+                    capture_output=True, text=True, timeout=5)
+                if note.returncode != 0:
+                    print("tb-tray: router note failed: %s"
+                          % (note.stderr.strip() or "unknown"), flush=True)
+            except (OSError, subprocess.SubprocessError) as e:
+                print("tb-tray: router note failed: %s" % e, flush=True)
         if healed:
             print("tb-tray: healed: %s" % "; ".join(healed), flush=True)
         return healed
