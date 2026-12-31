@@ -133,6 +133,11 @@ both failure modes seen in the wild:
   With the adaptive cadence this fires within ~10 s of the headset
   coming back into range, so the walk-away-and-return case recovers
   without a two-minute dead window
+- when a wedged transmitter answers again (`WEDGED -> LINKED`), the
+  audio pipe is reopened when the TB sink is default/selected or has a
+  live stream. An idle selected sink is included: on 2026-12-31 the next
+  call stream did not reopen it. An idle sink with another output selected
+  is left alone; the cooldown and own-reset guards still apply
 - when the dongle stops answering status queries at all (`WEDGED` -
   a hung control interface, seen around link transitions; no PC-side
   heal or profile flip can reach it), the tray issues a USB reset via
@@ -150,6 +155,15 @@ and back) - the same remedy as manually switching Analog/Digital in
 GNOME, which is what always revived a wedged dongle. (1.0.3 used a
 lighter suspend-toggle; a day of live wedges showed it was sometimes
 not enough.)
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+The transition tests stub GI, threads, notifications, and audio/hardware
+calls; they do not access the headset.
 
 ## License
 

@@ -44,13 +44,14 @@ v1.0.8 - detect the headset turning off, auto-heal its return:
                        churns; every answered poll said LINKED all
                        evening while the user heard audio die). Treat
                        the clear as a link re-establishment and kick
-                       - but ONLY while a stream is live on the sink
-                       (an idle sink suspends and reopens its pipe on
-                       the next stream anyway; kicking with nobody
-                       listening is pure churn), never within 120 s
-                       of our own reset (the 11-16 storm's 138 kicks
-                       were exactly that artifact), and at most once
-                       per KICK_COOLDOWN.
+                       when the TB sink is default/selected or has a
+                       live stream. An idle selected sink is included:
+                       2026-12-31 showed that the next call stream does
+                       not necessarily reopen the pipe. If another output
+                       is selected and idle, leave it alone. Never within
+                       120 s of our own reset (the 11-16 storm's 138 kicks
+                       were exactly that artifact), and at most once per
+                       KICK_COOLDOWN.
 
   sink muted           v1.0.9: the PipeWire-side mute of the TB sink
                        (the only mute the PC can see; the headset's
@@ -103,7 +104,7 @@ from gi.repository import AyatanaAppIndicator3 as AI  # noqa: E402
 from gi.repository import GLib, Gtk  # noqa: E402
 from gi.repository import Gio  # noqa: E402
 
-VERSION = "1.0.16"
+VERSION = "1.0.17"
 ICON_DIR = os.path.expanduser("~/.cache/tb-tray")
 LOW_BATT, REARM_BATT = 20, 25
 FAST_INTERVAL = 10          # poll cadence whenever the link is not up
@@ -488,7 +489,8 @@ class Tray:
             # at 300 s the recovery+kick lands up to 5 min after the user
             # powered the headset back on. While a stream is live someone
             # is listening - poll fast; idle epochs keep the slow cadence
-            # (nothing to restore until the next stream opens the pipe).
+            # to limit HID churn (recovery kicking is handled on the
+            # transition, including when the selected sink is idle).
             delay = (WEDGE_STREAM_INTERVAL if self.tb_stream_active()
                      else WEDGE_INTERVAL)
         else:
@@ -595,12 +597,12 @@ class Tray:
                 elif now - self.last_auto_kick < KICK_COOLDOWN:
                     print("tb-tray: wedge cleared after ~%d s (kick cooldown "
                           "- no kick)" % duration, flush=True)
-                elif self.tb_stream_active():
+                elif st.get("sink_default") or self.tb_stream_active():
                     self.last_auto_kick = now
                     print("tb-tray: wedge cleared after ~%d s - reopening "
-                          "the audio pipe (stream live; the UNLINKED phase "
-                          "of the link churn hides inside the wedge)" %
-                          duration, flush=True)
+                          "the audio pipe (TB sink selected/stream live; "
+                          "the UNLINKED phase of the link churn hides "
+                          "inside the wedge)" % duration, flush=True)
                     threading.Thread(target=self.kick_audio,
                                      args=("transmitter flap cleared",),
                                      daemon=True).start()
@@ -608,9 +610,9 @@ class Tray:
                                 "transmitter answered again - audio pipe "
                                 "reopened automatically")
                 else:
-                    print("tb-tray: wedge cleared after ~%d s (no stream "
-                          "playing - no kick; the next stream reopens the "
-                          "pipe)" % duration, flush=True)
+                    print("tb-tray: wedge cleared after ~%d s (no TB stream "
+                          "and another output is selected - no kick; leaving "
+                          "that output alone)" % duration, flush=True)
             else:
                 print("tb-tray: wedge cleared after ~%d s (state %s)"
                       % (duration, state), flush=True)
